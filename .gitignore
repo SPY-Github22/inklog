@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Local data & backups
+*.db
+*.db-wal
+*.db-shm
+.inklog-data/
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+*~
