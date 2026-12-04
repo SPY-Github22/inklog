@@ -335,8 +335,11 @@ class ConfigView(QWidget):
     def refresh(self) -> None:
         while self._list_layout.count():
             child = self._list_layout.takeAt(0)
-            if child.widget():
-                child.widget().deleteLater()
+            w = child.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
 
         items = self.db.list_schedule_items(include_inactive=True)
         if not items:
@@ -387,6 +390,7 @@ class ConfigView(QWidget):
 
             up_btn = QPushButton("↑")
             up_btn.setFixedWidth(36)
+            up_btn.setProperty("compactIcon", True)
             up_btn.setToolTip("Move up")
             up_btn.setEnabled(idx > 0)
             up_btn.clicked.connect(lambda _=False, i=idx, arr=items: self._move_item(arr, i, -1))
@@ -394,6 +398,7 @@ class ConfigView(QWidget):
 
             down_btn = QPushButton("↓")
             down_btn.setFixedWidth(36)
+            down_btn.setProperty("compactIcon", True)
             down_btn.setToolTip("Move down")
             down_btn.setEnabled(idx < len(items) - 1)
             down_btn.clicked.connect(lambda _=False, i=idx, arr=items: self._move_item(arr, i, 1))
