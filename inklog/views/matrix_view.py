@@ -72,6 +72,7 @@ class MatrixView(QWidget):
         self.jump_picker = QDateEdit()
         self.jump_picker.setCalendarPopup(True)
         self.jump_picker.setDisplayFormat("yyyy-MM-dd")
+        self.jump_picker.setMinimumWidth(134)
         self.jump_picker.setDate(QDate.currentDate())
         self.jump_picker.dateChanged.connect(self._on_jump_date)
         bar_l.addWidget(self.jump_picker)

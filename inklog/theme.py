@@ -54,6 +54,10 @@ def build_stylesheet(font_family: str) -> str:
         font-size: 14px;
     }}
 
+    QLabel {{
+        background-color: transparent;
+    }}
+
     QMainWindow, QDialog {{
         background-color: {PAPER_BG};
     }}
@@ -78,9 +82,9 @@ def build_stylesheet(font_family: str) -> str:
         background-color: {CREAM_PAPER};
     }}
 
-    QComboBox::drop-down {{
+    QComboBox::drop-down, QDateEdit::drop-down {{
         border-left: 2px solid {INK};
-        width: 26px;
+        width: 24px;
         background-color: {ACCENT_YELLOW};
         border-top-right-radius: 8px;
         border-bottom-right-radius: 8px;
@@ -93,6 +97,12 @@ def build_stylesheet(font_family: str) -> str:
         border-radius: 10px;
         padding: 6px 14px;
         font-weight: 700;
+        min-height: 28px;
+    }}
+
+    QPushButton[compactIcon="true"] {{
+        padding: 2px 6px;
+        min-width: 30px;
         min-height: 28px;
     }}
 

@@ -96,8 +96,9 @@ class TaskRowCard(ComicCard):
 
         if is_adhoc and on_delete_adhoc is not None:
             del_btn = QPushButton("×")
-            del_btn.setFixedWidth(32)
+            del_btn.setFixedWidth(34)
             del_btn.setToolTip("Remove quick task")
+            del_btn.setProperty("compactIcon", True)
             del_btn.setProperty("comicVariant", "danger")
             del_btn.clicked.connect(on_delete_adhoc)
             top.addWidget(del_btn)
@@ -189,6 +190,7 @@ class DailyView(QWidget):
         self.date_picker = QDateEdit()
         self.date_picker.setCalendarPopup(True)
         self.date_picker.setDisplayFormat("yyyy-MM-dd")
+        self.date_picker.setMinimumWidth(134)
         self.date_picker.dateChanged.connect(self._on_picker_changed)
         nav.addWidget(self.date_picker)
 
@@ -275,7 +277,8 @@ class DailyView(QWidget):
             btn = QPushButton(stamp if stamp else "None")
             btn.setCheckable(True)
             btn.setProperty("comicTab", True)
-            btn.setMinimumWidth(40 if stamp else 54)
+            btn.setProperty("compactIcon", True)
+            btn.setMinimumWidth(38 if stamp else 62)
             btn.clicked.connect(lambda _=False, s=stamp: self._select_mood(s))
             mood_row.addWidget(btn)
             self._mood_buttons.append((stamp, btn))
@@ -407,8 +410,11 @@ class DailyView(QWidget):
         self._row_cards.clear()
         while self._tasks_layout.count():
             child = self._tasks_layout.takeAt(0)
-            if child.widget():
-                child.widget().deleteLater()
+            w = child.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
 
         entries, adhoc, note = self.db.get_day_schedule(self.current_date)
 
