@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inklog"
+version = "0.1.0"
+description = "Paper-white comic-style native desktop daily schedule, infinite tracker, and notes app"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.5",
+]
+
+[project.scripts]
+inklog = "inklog.main:main"
+
+[tool.setuptools.packages.find]
+include = ["inklog*"]
