@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QDialog,
@@ -193,8 +193,18 @@ class InkLogMainWindow(QMainWindow):
 
         self.switch_tab(0)
 
-        if enable_tray and QSystemTrayIcon.isSystemTrayAvailable():
+        self._tray_retries = 0
+        if enable_tray:
+            self._ensure_tray_ready()
+
+    def _ensure_tray_ready(self) -> None:
+        if self._tray is not None or self._force_quit:
+            return
+        if QSystemTrayIcon.isSystemTrayAvailable():
             self._setup_tray()
+        elif self._tray_retries < 15:
+            self._tray_retries += 1
+            QTimer.singleShot(1000, self._ensure_tray_ready)
 
     def _setup_tray(self) -> None:
         self._tray = QSystemTrayIcon(create_app_icon(64), self)
