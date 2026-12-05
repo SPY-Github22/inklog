@@ -6,7 +6,7 @@ import json
 import os
 import sqlite3
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -21,7 +21,18 @@ BADGE_COLORS = [
     "#FFD166",  # Tangerine Pop
 ]
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
+
+
+def parse_hhmm(value: str) -> time:
+    """Parse and validate a 24-hour HH:MM time string."""
+    parts = value.strip().split(":")
+    if len(parts) != 2:
+        raise ValueError(f"Time must be HH:MM (got {value!r})")
+    hour, minute = int(parts[0]), int(parts[1])
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"Invalid HH:MM time: {value!r}")
+    return time(hour=hour, minute=minute)
 
 
 def default_db_path() -> Path:
@@ -69,6 +80,8 @@ class ScheduleItem:
     sort_order: int
     is_active: bool
     created_at: str
+    reminder_enabled: bool = False
+    reminder_offset_min: int = 0
 
     def applies_to(self, target: date | str) -> bool:
         """Return True if this schedule item appears on target_date."""
@@ -131,6 +144,59 @@ class DailyNote:
     content: str = ""
     mood_tag: str = ""
     updated_at: str = field(default_factory=_utc_now_iso)
+
+
+@dataclass(slots=True)
+class Reminder:
+    """A standalone one-off or recurring desktop reminder."""
+
+    id: int
+    title: str
+    notes: str
+    remind_date: str
+    remind_time: str
+    recurrence_type: str
+    recurrence_days: list[int]
+    sound_enabled: bool
+    is_active: bool
+    snoozed_until: Optional[str]
+    last_fired_date: Optional[str]
+    created_at: str
+
+    def applies_to(self, target: date | str) -> bool:
+        """Return True if this reminder applies on target date."""
+        if not self.is_active:
+            return False
+        d = _parse_date(target)
+        start = _parse_date(self.remind_date)
+        if d < start:
+            return False
+        rtype = self.recurrence_type
+        if rtype == "once":
+            return d == start
+        if rtype == "daily":
+            return True
+        if rtype == "weekdays":
+            return d.weekday() < 5
+        if rtype == "weekends":
+            return d.weekday() >= 5
+        if rtype == "custom_days":
+            return d.weekday() in self.recurrence_days
+        return False
+
+
+@dataclass(slots=True)
+class DueReminder:
+    """A concrete reminder instance ready to notify the user."""
+
+    kind: str  # "reminder" | "schedule"
+    ref_id: int
+    title: str
+    body: str
+    due_at: datetime
+    log_date: str
+    sound_enabled: bool = True
+    can_mark_done: bool = True
 
 
 class InkLogDB:
@@ -214,10 +280,45 @@ class InkLogDB:
                     mood_tag TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS reminders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    notes TEXT NOT NULL DEFAULT '',
+                    remind_date TEXT NOT NULL,
+                    remind_time TEXT NOT NULL,
+                    recurrence_type TEXT NOT NULL DEFAULT 'once',
+                    recurrence_days TEXT NOT NULL DEFAULT '[]',
+                    sound_enabled INTEGER NOT NULL DEFAULT 1,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    snoozed_until TEXT,
+                    last_fired_date TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS schedule_reminder_state (
+                    item_id INTEGER NOT NULL REFERENCES schedule_items(id) ON DELETE CASCADE,
+                    log_date TEXT NOT NULL,
+                    last_fired_at TEXT,
+                    snoozed_until TEXT,
+                    PRIMARY KEY (item_id, log_date)
+                );
                 """
             )
+            cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(schedule_items)").fetchall()
+            }
+            if "reminder_enabled" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE schedule_items ADD COLUMN reminder_enabled INTEGER NOT NULL DEFAULT 0"
+                )
+            if "reminder_offset_min" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE schedule_items ADD COLUMN reminder_offset_min INTEGER NOT NULL DEFAULT 0"
+                )
             self._conn.execute(
-                "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
                 (SCHEMA_VERSION,),
             )
 
@@ -275,6 +376,8 @@ class InkLogDB:
             sort_order=int(row["sort_order"]),
             is_active=bool(row["is_active"]),
             created_at=str(row["created_at"]),
+            reminder_enabled=bool(row["reminder_enabled"]),
+            reminder_offset_min=int(row["reminder_offset_min"]),
         )
 
     @staticmethod
@@ -308,6 +411,8 @@ class InkLogDB:
         end_date: Optional[str | date] = None,
         color_badge: str = "#FFE156",
         sort_order: Optional[int] = None,
+        reminder_enabled: bool = False,
+        reminder_offset_min: int = 0,
     ) -> ScheduleItem:
         """Create and persist a new configurable schedule item."""
         effective_start = start_date if start_date is not None else date.today()
@@ -327,9 +432,10 @@ class InkLogDB:
                 """
                 INSERT INTO schedule_items (
                     title, time_slot, recurrence_type, recurrence_days,
-                    start_date, end_date, color_badge, sort_order, is_active, created_at
+                    start_date, end_date, color_badge, sort_order, is_active, created_at,
+                    reminder_enabled, reminder_offset_min
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
                 """,
                 (
                     clean_title,
@@ -341,6 +447,8 @@ class InkLogDB:
                     color_badge.strip() or "#FFE156",
                     int(sort_order),
                     now,
+                    1 if reminder_enabled else 0,
+                    max(0, int(reminder_offset_min)),
                 ),
             )
             item_id = int(cur.lastrowid)
@@ -377,6 +485,8 @@ class InkLogDB:
         color_badge: Optional[str] = None,
         sort_order: Optional[int] = None,
         is_active: Optional[bool] = None,
+        reminder_enabled: Optional[bool] = None,
+        reminder_offset_min: Optional[int] = None,
     ) -> ScheduleItem:
         """Update fields of an existing schedule item."""
         existing = self.get_schedule_item(item_id)
@@ -400,13 +510,22 @@ class InkLogDB:
         new_color = existing.color_badge if color_badge is None else (color_badge.strip() or existing.color_badge)
         new_order = existing.sort_order if sort_order is None else int(sort_order)
         new_active = existing.is_active if is_active is None else bool(is_active)
+        new_rem_enabled = (
+            existing.reminder_enabled if reminder_enabled is None else bool(reminder_enabled)
+        )
+        new_rem_offset = (
+            existing.reminder_offset_min
+            if reminder_offset_min is None
+            else max(0, int(reminder_offset_min))
+        )
 
         with self._conn:
             self._conn.execute(
                 """
                 UPDATE schedule_items
                 SET title = ?, time_slot = ?, recurrence_type = ?, recurrence_days = ?,
-                    start_date = ?, end_date = ?, color_badge = ?, sort_order = ?, is_active = ?
+                    start_date = ?, end_date = ?, color_badge = ?, sort_order = ?, is_active = ?,
+                    reminder_enabled = ?, reminder_offset_min = ?
                 WHERE id = ?
                 """,
                 (
@@ -419,6 +538,8 @@ class InkLogDB:
                     new_color,
                     new_order,
                     1 if new_active else 0,
+                    1 if new_rem_enabled else 0,
+                    new_rem_offset,
                     item_id,
                 ),
             )
@@ -774,6 +895,341 @@ class InkLogDB:
         results.sort(key=lambda x: x["log_date"], reverse=True)
         return results[:limit]
 
+    # ------------------------------------------------------------------
+    # Reminders & Notification Scheduling
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_reminder(row: sqlite3.Row) -> Reminder:
+        return Reminder(
+            id=int(row["id"]),
+            title=str(row["title"]),
+            notes=str(row["notes"]),
+            remind_date=str(row["remind_date"]),
+            remind_time=str(row["remind_time"]),
+            recurrence_type=str(row["recurrence_type"]),
+            recurrence_days=_parse_days(str(row["recurrence_days"])),
+            sound_enabled=bool(row["sound_enabled"]),
+            is_active=bool(row["is_active"]),
+            snoozed_until=str(row["snoozed_until"]) if row["snoozed_until"] else None,
+            last_fired_date=str(row["last_fired_date"]) if row["last_fired_date"] else None,
+            created_at=str(row["created_at"]),
+        )
+
+    def create_reminder(
+        self,
+        title: str,
+        remind_time: str,
+        remind_date: Optional[str | date] = None,
+        *,
+        notes: str = "",
+        recurrence_type: str = "once",
+        recurrence_days: Iterable[int] = (),
+        sound_enabled: bool = True,
+    ) -> Reminder:
+        """Create and persist a standalone reminder."""
+        clean_title = title.strip()
+        if not clean_title:
+            raise ValueError("Reminder title cannot be empty.")
+        parsed_t = parse_hhmm(remind_time)
+        if recurrence_type not in VALID_RECURRENCE_TYPES:
+            raise ValueError(f"Unsupported recurrence_type: {recurrence_type}")
+        d_str = _parse_date(remind_date if remind_date is not None else date.today()).isoformat()
+        days = _parse_days(recurrence_days)
+        now = _utc_now_iso()
+        with self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO reminders (
+                    title, notes, remind_date, remind_time, recurrence_type,
+                    recurrence_days, sound_enabled, is_active, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                (
+                    clean_title,
+                    notes.strip(),
+                    d_str,
+                    parsed_t.strftime("%H:%M"),
+                    recurrence_type,
+                    json.dumps(days),
+                    1 if sound_enabled else 0,
+                    now,
+                ),
+            )
+            rem_id = int(cur.lastrowid)
+        rem = self.get_reminder(rem_id)
+        assert rem is not None
+        return rem
+
+    def get_reminder(self, reminder_id: int) -> Optional[Reminder]:
+        row = self._conn.execute(
+            "SELECT * FROM reminders WHERE id = ?", (reminder_id,)
+        ).fetchone()
+        return self._row_to_reminder(row) if row is not None else None
+
+    def list_reminders(self, include_inactive: bool = False) -> list[Reminder]:
+        sql = "SELECT * FROM reminders"
+        if not include_inactive:
+            sql += " WHERE is_active = 1"
+        sql += " ORDER BY is_active DESC, remind_date ASC, remind_time ASC, id ASC"
+        return [self._row_to_reminder(r) for r in self._conn.execute(sql).fetchall()]
+
+    def update_reminder(
+        self,
+        reminder_id: int,
+        *,
+        title: Optional[str] = None,
+        notes: Optional[str] = None,
+        remind_date: Optional[str | date] = None,
+        remind_time: Optional[str] = None,
+        recurrence_type: Optional[str] = None,
+        recurrence_days: Optional[Iterable[int]] = None,
+        sound_enabled: Optional[bool] = None,
+        is_active: Optional[bool] = None,
+    ) -> Reminder:
+        existing = self.get_reminder(reminder_id)
+        if existing is None:
+            raise KeyError(f"Reminder {reminder_id} not found.")
+        clean_title = (existing.title if title is None else title).strip()
+        if not clean_title:
+            raise ValueError("Reminder title cannot be empty.")
+        new_time = (
+            existing.remind_time
+            if remind_time is None
+            else parse_hhmm(remind_time).strftime("%H:%M")
+        )
+        new_rtype = existing.recurrence_type if recurrence_type is None else recurrence_type
+        if new_rtype not in VALID_RECURRENCE_TYPES:
+            raise ValueError(f"Unsupported recurrence_type: {new_rtype}")
+        new_date = (
+            existing.remind_date
+            if remind_date is None
+            else _parse_date(remind_date).isoformat()
+        )
+        new_days = (
+            existing.recurrence_days
+            if recurrence_days is None
+            else _parse_days(recurrence_days)
+        )
+        new_notes = existing.notes if notes is None else notes.strip()
+        new_sound = existing.sound_enabled if sound_enabled is None else bool(sound_enabled)
+        new_active = existing.is_active if is_active is None else bool(is_active)
+
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE reminders
+                SET title = ?, notes = ?, remind_date = ?, remind_time = ?,
+                    recurrence_type = ?, recurrence_days = ?, sound_enabled = ?, is_active = ?
+                WHERE id = ?
+                """,
+                (
+                    clean_title,
+                    new_notes,
+                    new_date,
+                    new_time,
+                    new_rtype,
+                    json.dumps(new_days),
+                    1 if new_sound else 0,
+                    1 if new_active else 0,
+                    reminder_id,
+                ),
+            )
+        updated = self.get_reminder(reminder_id)
+        assert updated is not None
+        return updated
+
+    def delete_reminder(self, reminder_id: int) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM reminders WHERE id = ?", (reminder_id,))
+
+    def mark_reminder_fired(self, kind: str, ref_id: int, fired_date: str | date) -> None:
+        d_str = _parse_date(fired_date).isoformat()
+        now_local = datetime.now().isoformat(timespec="seconds")
+        with self._conn:
+            if kind == "reminder":
+                rem = self.get_reminder(ref_id)
+                if rem is None:
+                    return
+                if rem.recurrence_type == "once":
+                    self._conn.execute(
+                        "UPDATE reminders SET last_fired_date = ?, snoozed_until = NULL, is_active = 0 WHERE id = ?",
+                        (d_str, ref_id),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE reminders SET last_fired_date = ?, snoozed_until = NULL WHERE id = ?",
+                        (d_str, ref_id),
+                    )
+            elif kind == "schedule":
+                self._conn.execute(
+                    """
+                    INSERT INTO schedule_reminder_state (item_id, log_date, last_fired_at, snoozed_until)
+                    VALUES (?, ?, ?, NULL)
+                    ON CONFLICT(item_id, log_date) DO UPDATE SET
+                        last_fired_at = excluded.last_fired_at,
+                        snoozed_until = NULL
+                    """,
+                    (ref_id, d_str, now_local),
+                )
+
+    def snooze_reminder(self, kind: str, ref_id: int, until_dt: datetime, log_date: Optional[str | date] = None) -> None:
+        until_str = until_dt.isoformat(timespec="seconds")
+        with self._conn:
+            if kind == "reminder":
+                self._conn.execute(
+                    "UPDATE reminders SET snoozed_until = ? WHERE id = ?",
+                    (until_str, ref_id),
+                )
+            elif kind == "schedule":
+                d_str = _parse_date(log_date if log_date is not None else until_dt.date()).isoformat()
+                self._conn.execute(
+                    """
+                    INSERT INTO schedule_reminder_state (item_id, log_date, last_fired_at, snoozed_until)
+                    VALUES (?, ?, NULL, ?)
+                    ON CONFLICT(item_id, log_date) DO UPDATE SET
+                        snoozed_until = excluded.snoozed_until
+                    """,
+                    (ref_id, d_str, until_str),
+                )
+
+    def get_due_reminders(
+        self,
+        now: Optional[datetime] = None,
+        catchup_window_minutes: int = 15,
+    ) -> tuple[list[DueReminder], list[DueReminder]]:
+        """
+        Evaluate standalone reminders and timed schedule items at `now`.
+
+        Returns (due_now, missed_today) where:
+        - due_now: reminders due within [due_at, due_at + catchup_window_minutes] or snoozed_until <= now.
+        - missed_today: reminders from earlier today (> catchup_window_minutes ago) that never fired today.
+        """
+        current = now or datetime.now()
+        today = current.date()
+        today_str = today.isoformat()
+        window = timedelta(minutes=max(1, int(catchup_window_minutes)))
+
+        due_now: list[DueReminder] = []
+        missed_today: list[DueReminder] = []
+
+        # 1. Standalone reminders
+        for rem in self.list_reminders(include_inactive=False):
+            if rem.snoozed_until:
+                snooze_dt = datetime.fromisoformat(rem.snoozed_until)
+                if current >= snooze_dt:
+                    due_now.append(
+                        DueReminder(
+                            kind="reminder",
+                            ref_id=rem.id,
+                            title=rem.title,
+                            body=rem.notes or f"Snoozed reminder ({rem.remind_time})",
+                            due_at=snooze_dt,
+                            log_date=today_str,
+                            sound_enabled=rem.sound_enabled,
+                            can_mark_done=True,
+                        )
+                    )
+                continue
+
+            if not rem.applies_to(today):
+                continue
+            if rem.last_fired_date == today_str:
+                continue
+
+            t_val = parse_hhmm(rem.remind_time)
+            due_dt = datetime.combine(today, t_val)
+            if current < due_dt:
+                continue
+
+            entry = DueReminder(
+                kind="reminder",
+                ref_id=rem.id,
+                title=rem.title,
+                body=rem.notes or f"Scheduled for {rem.remind_time}",
+                due_at=due_dt,
+                log_date=today_str,
+                sound_enabled=rem.sound_enabled,
+                can_mark_done=True,
+            )
+            if current <= due_dt + window:
+                due_now.append(entry)
+            else:
+                missed_today.append(entry)
+
+        # 2. Schedule-linked reminders
+        state_rows = self._conn.execute(
+            "SELECT item_id, last_fired_at, snoozed_until FROM schedule_reminder_state WHERE log_date = ?",
+            (today_str,),
+        ).fetchall()
+        states = {int(r["item_id"]): r for r in state_rows}
+
+        check_rows = self._conn.execute(
+            "SELECT item_id, checked FROM check_logs WHERE log_date = ?",
+            (today_str,),
+        ).fetchall()
+        checked_ids = {int(r["item_id"]) for r in check_rows if bool(r["checked"])}
+
+        for item in self.list_schedule_items(include_inactive=False):
+            if not item.reminder_enabled or not item.time_slot:
+                continue
+            if item.id in checked_ids or not item.applies_to(today):
+                continue
+            try:
+                slot_t = parse_hhmm(item.time_slot)
+            except ValueError:
+                continue
+
+            st = states.get(item.id)
+            if st is not None and st["snoozed_until"]:
+                snooze_dt = datetime.fromisoformat(str(st["snoozed_until"]))
+                if current >= snooze_dt:
+                    due_now.append(
+                        DueReminder(
+                            kind="schedule",
+                            ref_id=item.id,
+                            title=item.title,
+                            body=f"Schedule task ({item.time_slot}) • Snoozed",
+                            due_at=snooze_dt,
+                            log_date=today_str,
+                            sound_enabled=True,
+                            can_mark_done=True,
+                        )
+                    )
+                continue
+
+            if st is not None and st["last_fired_at"]:
+                continue
+
+            due_dt = datetime.combine(today, slot_t) - timedelta(minutes=max(0, item.reminder_offset_min))
+            if current < due_dt:
+                continue
+
+            offset_note = (
+                f"Starts in {item.reminder_offset_min}m ({item.time_slot})"
+                if item.reminder_offset_min > 0
+                else f"Scheduled now ({item.time_slot})"
+            )
+            entry = DueReminder(
+                kind="schedule",
+                ref_id=item.id,
+                title=item.title,
+                body=offset_note,
+                due_at=due_dt,
+                log_date=today_str,
+                sound_enabled=True,
+                can_mark_done=True,
+            )
+            if current <= due_dt + window:
+                due_now.append(entry)
+            else:
+                missed_today.append(entry)
+
+        due_now.sort(key=lambda r: r.due_at)
+        missed_today.sort(key=lambda r: r.due_at)
+        return due_now, missed_today
+
     def export_raw_snapshot(self) -> dict:
         """Return full database snapshot as a JSON-serializable dictionary."""
         items = [
@@ -789,6 +1245,8 @@ class InkLogDB:
                 "sort_order": it.sort_order,
                 "is_active": it.is_active,
                 "created_at": it.created_at,
+                "reminder_enabled": it.reminder_enabled,
+                "reminder_offset_min": it.reminder_offset_min,
             }
             for it in self.list_schedule_items(include_inactive=True)
         ]
@@ -810,6 +1268,16 @@ class InkLogDB:
                 "SELECT log_date, content, mood_tag, updated_at FROM daily_notes ORDER BY log_date"
             ).fetchall()
         ]
+        reminders = [
+            dict(r)
+            for r in self._conn.execute(
+                """
+                SELECT id, title, notes, remind_date, remind_time, recurrence_type,
+                       recurrence_days, sound_enabled, is_active, snoozed_until, last_fired_date, created_at
+                FROM reminders ORDER BY id
+                """
+            ).fetchall()
+        ]
         return {
             "schema_version": SCHEMA_VERSION,
             "exported_at": _utc_now_iso(),
@@ -817,6 +1285,7 @@ class InkLogDB:
             "check_logs": check_logs,
             "adhoc_tasks": adhoc,
             "daily_notes": notes,
+            "reminders": reminders,
         }
 
     def restore_raw_snapshot(self, payload: dict) -> None:
@@ -827,6 +1296,8 @@ class InkLogDB:
             self._conn.execute("DELETE FROM check_logs")
             self._conn.execute("DELETE FROM adhoc_tasks")
             self._conn.execute("DELETE FROM daily_notes")
+            self._conn.execute("DELETE FROM schedule_reminder_state")
+            self._conn.execute("DELETE FROM reminders")
             self._conn.execute("DELETE FROM schedule_items")
 
             for it in payload.get("schedule_items", []):
@@ -834,8 +1305,9 @@ class InkLogDB:
                     """
                     INSERT INTO schedule_items (
                         id, title, time_slot, recurrence_type, recurrence_days,
-                        start_date, end_date, color_badge, sort_order, is_active, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        start_date, end_date, color_badge, sort_order, is_active, created_at,
+                        reminder_enabled, reminder_offset_min
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         int(it["id"]),
@@ -849,6 +1321,8 @@ class InkLogDB:
                         int(it.get("sort_order", 0)),
                         1 if it.get("is_active", True) else 0,
                         str(it.get("created_at", _utc_now_iso())),
+                        1 if it.get("reminder_enabled", False) else 0,
+                        int(it.get("reminder_offset_min", 0)),
                     ),
                 )
 
@@ -898,6 +1372,30 @@ class InkLogDB:
                         str(n.get("content", "")),
                         str(n.get("mood_tag", "")),
                         str(n.get("updated_at", _utc_now_iso())),
+                    ),
+                )
+
+            for r in payload.get("reminders", []):
+                self._conn.execute(
+                    """
+                    INSERT INTO reminders (
+                        id, title, notes, remind_date, remind_time, recurrence_type,
+                        recurrence_days, sound_enabled, is_active, snoozed_until, last_fired_date, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        int(r["id"]),
+                        str(r["title"]),
+                        str(r.get("notes", "")),
+                        str(r["remind_date"]),
+                        str(r["remind_time"]),
+                        str(r.get("recurrence_type", "once")),
+                        json.dumps(_parse_days(r.get("recurrence_days", []))),
+                        1 if r.get("sound_enabled", True) else 0,
+                        1 if r.get("is_active", True) else 0,
+                        r.get("snoozed_until"),
+                        r.get("last_fired_date"),
+                        str(r.get("created_at", _utc_now_iso())),
                     ),
                 )
 
