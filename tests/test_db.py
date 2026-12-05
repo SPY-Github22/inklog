@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from inklog.db import InkLogDB
@@ -127,6 +127,49 @@ class TestInkLogDB(unittest.TestCase):
             self.db.create_schedule_item("   ")
         with self.assertRaises(ValueError):
             self.db.create_schedule_item("Bad range", start_date="2026-12-10", end_date="2026-12-01")
+
+    def test_standalone_and_schedule_reminders_due_and_snooze(self) -> None:
+        rem = self.db.create_reminder(
+            "Take vitamins",
+            "09:00",
+            remind_date="2026-12-05",
+            notes="With breakfast",
+            recurrence_type="daily",
+        )
+        missed_old = self.db.create_reminder(
+            "Morning meds",
+            "07:00",
+            remind_date="2026-12-05",
+            recurrence_type="once",
+        )
+        sched = self.db.create_schedule_item(
+            "Standup",
+            time_slot="09:15",
+            recurrence_type="daily",
+            start_date="2026-12-01",
+            reminder_enabled=True,
+            reminder_offset_min=10,  # due at 09:05
+        )
+
+        # At 09:06, rem (09:00) and sched (09:05) are due now; missed_old (07:00) is missed today
+        now = datetime(2026, 12, 5, 9, 6, 0)
+        due_now, missed_today = self.db.get_due_reminders(now=now, catchup_window_minutes=15)
+        self.assertEqual([(d.kind, d.ref_id) for d in due_now], [("reminder", rem.id), ("schedule", sched.id)])
+        self.assertEqual([(m.kind, m.ref_id) for m in missed_today], [("reminder", missed_old.id)])
+
+        # Snooze schedule reminder for 10m -> not due at 09:06, due at 09:16
+        self.db.snooze_reminder("schedule", sched.id, now + timedelta(minutes=10), log_date=now.date())
+        due_after_snooze, _ = self.db.get_due_reminders(now=now, catchup_window_minutes=15)
+        self.assertEqual([(d.kind, d.ref_id) for d in due_after_snooze], [("reminder", rem.id)])
+
+        due_later, _ = self.db.get_due_reminders(now=now + timedelta(minutes=11), catchup_window_minutes=15)
+        self.assertTrue(any(d.kind == "schedule" and d.ref_id == sched.id for d in due_later))
+
+        # Mark rem fired -> does not re-fire same day; checking sched suppresses its reminder
+        self.db.mark_reminder_fired("reminder", rem.id, now.date())
+        self.db.set_check_state(sched.id, now.date(), True)
+        due_done, _ = self.db.get_due_reminders(now=now + timedelta(minutes=11), catchup_window_minutes=15)
+        self.assertEqual(due_done, [])
 
 
 if __name__ == "__main__":
