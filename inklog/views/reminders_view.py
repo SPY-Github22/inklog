@@ -288,9 +288,10 @@ class RemindersView(QWidget):
             for it in self.db.list_schedule_items(include_inactive=False)
             if it.reminder_enabled and it.time_slot
         )
+        verb = "has" if linked_count == 1 else "have"
         self.sub_lbl.setText(
             f"Pop-up KDE notifications with Mark Done & Snooze 10m • "
-            f"{linked_count} timed schedule item{'s' if linked_count != 1 else ''} also have auto-reminders enabled."
+            f"{linked_count} timed schedule item{'s' if linked_count != 1 else ''} also {verb} auto-reminders enabled."
         )
 
         while self._list_layout.count():

@@ -27,10 +27,12 @@ from PySide6.QtWidgets import (
 
 from inklog.db import InkLogDB
 from inklog.exporter import export_json_backup, export_markdown_range, import_json_backup
+from inklog.notifier import DesktopNotifier, ReminderScheduler
 from inklog.theme import ACCENT_YELLOW, CREAM_PAPER, INK, INK_MUTED, PAPER_BG
 from inklog.views.config_view import ConfigView
 from inklog.views.daily_view import DailyView
 from inklog.views.matrix_view import MatrixView
+from inklog.views.reminders_view import RemindersView
 from inklog.widgets import ComicCard, ComicPill, create_app_icon
 
 
@@ -140,8 +142,14 @@ class InkLogMainWindow(QMainWindow):
         # Navigation tabs
         self.tab_daily = QPushButton("Daily")
         self.tab_matrix = QPushButton("Infinite Matrix")
+        self.tab_reminders = QPushButton("Reminders")
         self.tab_config = QPushButton("Configure Schedule")
-        self._nav_buttons = [self.tab_daily, self.tab_matrix, self.tab_config]
+        self._nav_buttons = [
+            self.tab_daily,
+            self.tab_matrix,
+            self.tab_reminders,
+            self.tab_config,
+        ]
         for idx, btn in enumerate(self._nav_buttons):
             btn.setCheckable(True)
             btn.setProperty("comicTab", True)
@@ -168,10 +176,12 @@ class InkLogMainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.daily_view = DailyView(self.db)
         self.matrix_view = MatrixView(self.db)
+        self.reminders_view = RemindersView(self.db)
         self.config_view = ConfigView(self.db)
 
         self.stack.addWidget(self.daily_view)
         self.stack.addWidget(self.matrix_view)
+        self.stack.addWidget(self.reminders_view)
         self.stack.addWidget(self.config_view)
         root.addWidget(self.stack, 1)
 
@@ -184,11 +194,24 @@ class InkLogMainWindow(QMainWindow):
         self.matrix_view.open_date_requested.connect(self._open_date_from_matrix)
         self.config_view.schedule_changed.connect(self._on_schedule_changed)
 
+        # Desktop Notification & Reminder Scheduler
+        self.notifier = DesktopNotifier(
+            tray_provider=lambda: self._tray,
+            enable_sound=enable_tray,
+            parent=self,
+        )
+        self.scheduler = ReminderScheduler(self.db, self.notifier, parent=self)
+        self.scheduler.data_changed.connect(self._on_reminder_data_changed)
+        self.scheduler.open_requested.connect(self.bring_to_front)
+        self.reminders_view.test_notify_requested.connect(self.scheduler.test_fire_reminder)
+        self.reminders_view.reminders_changed.connect(lambda: self.scheduler.check_now())
+
         # Shortcuts
         QShortcut(QKeySequence("Ctrl+F"), self, activated=self.open_search_dialog)
         QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self.switch_tab(0))
         QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self.switch_tab(1))
         QShortcut(QKeySequence("Ctrl+3"), self, activated=lambda: self.switch_tab(2))
+        QShortcut(QKeySequence("Ctrl+4"), self, activated=lambda: self.switch_tab(3))
         QShortcut(QKeySequence("Ctrl+Q"), self, activated=self.quit_application)
 
         self.switch_tab(0)
@@ -196,6 +219,7 @@ class InkLogMainWindow(QMainWindow):
         self._tray_retries = 0
         if enable_tray:
             self._ensure_tray_ready()
+            self.scheduler.start()
 
     def _ensure_tray_ready(self) -> None:
         if self._tray is not None or self._force_quit:
@@ -218,6 +242,10 @@ class InkLogMainWindow(QMainWindow):
         today_action = QAction("Jump to Today", self)
         today_action.triggered.connect(self._tray_open_today)
         menu.addAction(today_action)
+
+        rem_action = QAction("New Reminder...", self)
+        rem_action.triggered.connect(self._tray_new_reminder)
+        menu.addAction(rem_action)
 
         menu.addSeparator()
         quit_action = QAction("Quit InkLog", self)
@@ -252,6 +280,11 @@ class InkLogMainWindow(QMainWindow):
         self.switch_tab(0)
         self.bring_to_front()
 
+    def _tray_new_reminder(self) -> None:
+        self.switch_tab(2)
+        self.bring_to_front()
+        self.reminders_view.open_new_dialog()
+
     def switch_tab(self, index: int) -> None:
         self.daily_view.flush_pending()
         for i, btn in enumerate(self._nav_buttons):
@@ -262,6 +295,8 @@ class InkLogMainWindow(QMainWindow):
         elif index == 1:
             self.matrix_view.refresh()
         elif index == 2:
+            self.reminders_view.refresh()
+        elif index == 3:
             self.config_view.refresh()
 
     def _open_date_from_matrix(self, target: date) -> None:
@@ -271,6 +306,12 @@ class InkLogMainWindow(QMainWindow):
     def _on_schedule_changed(self) -> None:
         self.daily_view.refresh()
         self.matrix_view.refresh()
+        self.reminders_view.refresh()
+
+    def _on_reminder_data_changed(self) -> None:
+        self.daily_view.refresh()
+        self.matrix_view.refresh()
+        self.reminders_view.refresh()
 
     def open_search_dialog(self) -> None:
         self.daily_view.flush_pending()
@@ -325,6 +366,7 @@ class InkLogMainWindow(QMainWindow):
 
     def quit_application(self) -> None:
         self._force_quit = True
+        self.scheduler.stop()
         self.daily_view.flush_pending()
         if self._tray is not None:
             self._tray.hide()

@@ -177,10 +177,16 @@ class TestUIContrastErgonomicsAndWorkflow(unittest.TestCase):
         self.assertEqual(self.win.stack.currentIndex(), 1)
         self.assertGreaterEqual(self.win.matrix_view.table.rowCount(), 21)
 
-        # 5. Switch to Configure Schedule tab
+        # 5. Switch to Reminders tab and verify reminder renders
+        self.db.create_reminder("Evening Walk", "19:30", remind_date=date.today().isoformat())
         self.win.switch_tab(2)
         self.app.processEvents()
         self.assertEqual(self.win.stack.currentIndex(), 2)
+
+        # 6. Switch to Configure Schedule tab
+        self.win.switch_tab(3)
+        self.app.processEvents()
+        self.assertEqual(self.win.stack.currentIndex(), 3)
 
 
 if __name__ == "__main__":
