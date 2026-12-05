@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from inklog.db import BADGE_COLORS, InkLogDB, ScheduleItem
+from inklog.db import BADGE_COLORS, InkLogDB, ScheduleItem, parse_hhmm
 from inklog.theme import ACCENT_YELLOW, CREAM_PAPER, INK, INK_MUTED, PAPER_BG
 from inklog.widgets import ComicCard, ComicPill
 
@@ -71,7 +71,33 @@ class ScheduleItemDialog(QDialog):
 
         self.time_input = QLineEdit(existing.time_slot if existing else "")
         self.time_input.setPlaceholderText("Optional HH:MM (e.g. 07:30) or leave blank")
+        self.time_input.textChanged.connect(self._update_reminder_controls)
         form.addRow("Time Slot", self.time_input)
+
+        rem_row = QWidget()
+        rem_l = QHBoxLayout(rem_row)
+        rem_l.setContentsMargins(0, 0, 0, 0)
+        rem_l.setSpacing(8)
+        self.reminder_check = QCheckBox("Notify me")
+        self.reminder_check.setChecked(existing.reminder_enabled if existing else False)
+        self.reminder_check.toggled.connect(self._update_reminder_controls)
+        rem_l.addWidget(self.reminder_check)
+
+        self.reminder_offset_combo = QComboBox()
+        for mins, label in (
+            (0, "At exact time"),
+            (5, "5 min before"),
+            (10, "10 min before"),
+            (15, "15 min before"),
+            (30, "30 min before"),
+        ):
+            self.reminder_offset_combo.addItem(label, mins)
+        if existing:
+            oidx = self.reminder_offset_combo.findData(existing.reminder_offset_min)
+            if oidx >= 0:
+                self.reminder_offset_combo.setCurrentIndex(oidx)
+        rem_l.addWidget(self.reminder_offset_combo, 1)
+        form.addRow("Reminder", rem_row)
 
         self.recurrence_combo = QComboBox()
         for key, label in RECURRENCE_OPTIONS:
@@ -162,6 +188,7 @@ class ScheduleItemDialog(QDialog):
         self._refresh_color_buttons()
         self._update_custom_days_visibility()
         self._on_infinite_toggled(self.infinite_check.isChecked())
+        self._update_reminder_controls()
 
     def _pick_color(self, color: str) -> None:
         self._selected_color = color
@@ -186,6 +213,11 @@ class ScheduleItemDialog(QDialog):
         else:
             self.end_date_edit.setEnabled(not self.infinite_check.isChecked())
 
+    def _update_reminder_controls(self) -> None:
+        has_time = bool(self.time_input.text().strip())
+        self.reminder_check.setEnabled(has_time)
+        self.reminder_offset_combo.setEnabled(has_time and self.reminder_check.isChecked())
+
     def _on_infinite_toggled(self, checked: bool) -> None:
         rtype = self.recurrence_combo.currentData()
         self.end_date_edit.setEnabled((not checked) and rtype != "once")
@@ -204,6 +236,17 @@ class ScheduleItemDialog(QDialog):
                 QMessageBox.warning(
                     self, "Invalid Date Range", "End date cannot be earlier than start date."
                 )
+                return
+        if self.reminder_check.isChecked():
+            try:
+                parse_hhmm(self.time_input.text())
+            except ValueError:
+                QMessageBox.warning(
+                    self,
+                    "Invalid Time Slot",
+                    "To enable a reminder, enter Time Slot in 24-hour HH:MM format (e.g. 07:30).",
+                )
+                self.time_input.setFocus()
                 return
         self.accept()
 
@@ -225,6 +268,8 @@ class ScheduleItemDialog(QDialog):
             "start_date": start_str,
             "end_date": end_str,
             "color_badge": self._selected_color,
+            "reminder_enabled": bool(self.time_input.text().strip()) and self.reminder_check.isChecked(),
+            "reminder_offset_min": int(self.reminder_offset_combo.currentData()),
         }
 
 
@@ -373,6 +418,13 @@ class ConfigView(QWidget):
             top_line.setSpacing(8)
             if item.time_slot:
                 top_line.addWidget(ComicPill(item.time_slot, item.color_badge))
+            if item.reminder_enabled and item.time_slot:
+                off_txt = (
+                    f"🔔 -{item.reminder_offset_min}m"
+                    if item.reminder_offset_min > 0
+                    else "🔔 On time"
+                )
+                top_line.addWidget(ComicPill(off_txt, ACCENT_YELLOW))
             name_lbl = QLabel(item.title)
             name_lbl.setStyleSheet(
                 f"font-size: 15px; font-weight: 800; {'color: #71717A;' if not item.is_active else ''}"
