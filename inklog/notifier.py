@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Optional
 
-from PySide6.QtCore import QObject, QProcess, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QProcess, QTimer, SLOT, Signal, Slot
 from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage
 from PySide6.QtWidgets import QSystemTrayIcon
 
@@ -58,25 +58,27 @@ class DesktopNotifier(QObject):
             "/org/freedesktop/Notifications",
             "org.freedesktop.Notifications",
             "ActionInvoked",
-            self._on_action_invoked,
+            self,
+            SLOT("_on_action_invoked(uint,QString)"),
         )
         bus.connect(
             "org.freedesktop.Notifications",
             "/org/freedesktop/Notifications",
             "org.freedesktop.Notifications",
             "NotificationClosed",
-            self._on_notification_closed,
+            self,
+            SLOT("_on_notification_closed(uint,uint)"),
         )
         self._dbus_connected = True
 
-    @Slot(int, str)
+    @Slot("uint", str)
     def _on_action_invoked(self, notif_id: int, action_key: str) -> None:
         meta = self._pending.pop(int(notif_id), None)
         if meta is not None:
             kind, ref_id, log_date = meta
             self.action_triggered.emit(kind, ref_id, log_date, action_key)
 
-    @Slot(int, int)
+    @Slot("uint", "uint")
     def _on_notification_closed(self, notif_id: int, _reason: int) -> None:
         self._pending.pop(int(notif_id), None)
 
